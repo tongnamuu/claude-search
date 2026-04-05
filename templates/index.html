@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Claude Chat Search</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% include "nav.html" %}
+  <div class="container">
+
+    <div class="search-box">
+      <input type="text" id="searchInput" placeholder="대화 내용 검색..." autofocus>
+      <button onclick="doSearch()">검색</button>
+      <button onclick="doSync()" id="syncBtn" style="background:#30363d;color:#8b949e;font-size:13px;padding:10px 14px">&#x21bb; Sync</button>
+    </div>
+    <div id="syncStatus" style="font-size:13px;color:#8b949e;margin-bottom:8px;display:none"></div>
+
+    <div class="filters" id="filters"></div>
+    <div class="result-count" id="resultCount"></div>
+    <div id="results"></div>
+    <div class="pagination" id="pagination"></div>
+  </div>
+
+  <script>
+    let currentPage = 1;
+    let currentQuery = '';
+    let currentProject = '';
+
+    const searchInput = document.getElementById('searchInput');
+    searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+
+    // 뒤로가기/앞으로가기 지원
+    window.addEventListener('popstate', () => {
+      const p = new URLSearchParams(location.search);
+      currentQuery = p.get('q') || '';
+      currentProject = p.get('project') || '';
+      searchInput.value = currentQuery;
+      if (currentQuery || currentProject) {
+        doSearch(1, true);
+      } else {
+        document.getElementById('results').innerHTML = '';
+        document.getElementById('resultCount').textContent = '';
+        document.getElementById('pagination').innerHTML = '';
+        loadProjects();
+      }
+    });
+
+    async function doSync() {
+      const btn = document.getElementById('syncBtn');
+      const status = document.getElementById('syncStatus');
+      btn.disabled = true;
+      btn.textContent = '⏳ 동기화 중...';
+      status.style.display = 'block';
+      status.textContent = '새 대화를 스캔하고 있습니다...';
+      try {
+        const res = await fetch('/api/sync', {method: 'POST'});
+        const data = await res.json();
+        status.textContent = `동기화 완료: 신규 ${data.new_documents}건 추가 (총 ${data.after.toLocaleString()}건, ${data.elapsed_seconds}초)`;
+        status.style.color = '#3fb950';
+        loadProjects();
+      } catch(e) {
+        status.textContent = '동기화 실패: ' + e.message;
+        status.style.color = '#f85149';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '↻ Sync';
+        setTimeout(() => { status.style.display = 'none'; status.style.color = '#8b949e'; }, 5000);
+      }
+    }
+
+    // 페이지 로드 시 URL 파라미터 체크
+    const params = new URLSearchParams(location.search);
+    if (params.get('q')) {
+      searchInput.value = params.get('q');
+      currentProject = params.get('project') || '';
+      doSearch();
+    } else {
+      loadProjects();
+    }
+
+    async function loadProjects() {
+      const res = await fetch('/api/projects');
+      const projects = await res.json();
+      const el = document.getElementById('filters');
+      el.innerHTML = '<strong style="color:#8b949e;font-size:13px">프로젝트:</strong> ' +
+        projects.map(p =>
+          `<a class="filter-chip" href="#" onclick="filterProject('${p.name}');return false">
+            ${p.name.replace(/-/g,'/')} <small>(${p.conversation_count})</small>
+          </a>`
+        ).join('');
+    }
+
+    function filterProject(name) {
+      currentProject = currentProject === name ? '' : name;
+      document.querySelectorAll('.filter-chip').forEach(c => {
+        c.classList.toggle('active', c.textContent.includes(name.replace(/-/g,'/')));
+      });
+      currentPage = 1;
+      doSearch();
+    }
+
+    async function doSearch(page = 1, skipPush = false) {
+      currentPage = page;
+      currentQuery = searchInput.value;
+
+      const params = new URLSearchParams({
+        q: currentQuery,
+        project: currentProject,
+        page: currentPage,
+        size: 20,
+      });
+
+      const res = await fetch('/api/search?' + params);
+      const data = await res.json();
+      renderResults(data);
+
+      // URL 업데이트 (pushState로 뒤로가기 지원)
+      const urlParams = new URLSearchParams();
+      if (currentQuery) urlParams.set('q', currentQuery);
+      if (currentProject) urlParams.set('project', currentProject);
+      if (!skipPush) {
+        const newUrl = urlParams.toString() ? '?' + urlParams : '/';
+        history.pushState({q: currentQuery, project: currentProject, page: currentPage}, '', newUrl);
+      }
+    }
+
+    function renderResults(data) {
+      document.getElementById('resultCount').textContent =
+        data.total > 0 ? `${data.total.toLocaleString()}건 검색됨` : currentQuery ? '결과 없음' : '';
+
+      const el = document.getElementById('results');
+      if (!data.hits.length) {
+        el.innerHTML = currentQuery ? '<div class="loading">검색 결과가 없습니다</div>' : '';
+        return;
+      }
+
+      el.innerHTML = data.hits.map(h => `
+        <div class="result-item" onclick="location.href='/conversation/${h.conversation_id}'">
+          <div class="result-meta">
+            <span class="role-badge ${h.role}">${h.role}</span>
+            <span>${h.project?.replace(/-/g,'/') || ''}</span>
+            <span>${h.timestamp ? new Date(h.timestamp).toLocaleString('ko-KR') : ''}</span>
+          </div>
+          <div class="result-content">${sanitizeHighlight(h.content)}</div>
+        </div>
+      `).join('');
+
+      // 페이지네이션
+      const totalPages = Math.ceil(data.total / data.size);
+      const pg = document.getElementById('pagination');
+      if (totalPages <= 1) { pg.innerHTML = ''; return; }
+
+      let html = '';
+      if (currentPage > 1)
+        html += `<a href="#" onclick="doSearch(${currentPage-1});return false">&laquo; 이전</a>`;
+      html += `<span style="color:#8b949e;padding:6px">${currentPage} / ${totalPages}</span>`;
+      if (currentPage < totalPages)
+        html += `<a href="#" onclick="doSearch(${currentPage+1});return false">다음 &raquo;</a>`;
+      pg.innerHTML = html;
+    }
+
+    function sanitizeHighlight(html) {
+      // <mark>...</mark>만 보존하고 나머지 HTML 이스케이프
+      const PH = '::MARK_OPEN::';
+      const PHE = '::MARK_CLOSE::';
+      let s = html.replace(/<mark>/g, PH).replace(/<\/mark>/g, PHE);
+      const d = document.createElement('div');
+      d.textContent = s;
+      s = d.innerHTML;
+      return s.replaceAll(PH, '<mark>').replaceAll(PHE, '</mark>');
+    }
+  </script>
+</body>
+</html>

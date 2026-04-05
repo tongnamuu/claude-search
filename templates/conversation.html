@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>대화 보기 - Claude Chat Search</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% include "nav.html" %}
+  <div class="container">
+
+    <div class="conv-header">
+      <div class="meta">
+        <strong>대화 ID:</strong> {{ conversation_id }}<br>
+        <strong>프로젝트:</strong> {{ project.replace('-', '/') }}<br>
+        <strong>메시지 수:</strong> {{ messages|length }}건
+      </div>
+    </div>
+
+    <div id="messages">
+      {% for msg in messages %}
+      <div class="message {{ msg.role }}">
+        <div class="msg-header">
+          <span class="role-badge {{ msg.role }}">{{ msg.role }}</span>
+          <span>{{ msg.timestamp }}</span>
+        </div>
+        <div class="msg-body">{{ msg.content }}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <script>
+    // 코드 블록 처리
+    document.querySelectorAll('.msg-body').forEach(el => {
+      let html = el.textContent;
+      // ```...``` 코드 블록 변환
+      html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        return `<pre><code>${escapeHtml(code.trim())}</code></pre>`;
+      });
+      // 인라인 `code` 변환
+      html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+      // 줄바꿈 유지
+      html = html.replace(/\n/g, '<br>');
+      el.innerHTML = html;
+    });
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+  </script>
+</body>
+</html>

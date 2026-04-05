@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>분석 - Claude Chat Search</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% include "nav.html" %}
+  <div class="container">
+
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+      <button onclick="runAnalysis()" id="analyzeBtn" class="btn-primary">Analyze</button>
+      <span id="analyzeStatus" style="font-size:13px;color:#8b949e"></span>
+    </div>
+
+    <div id="results" style="display:none">
+
+      <h2>전체 요약</h2>
+      <div class="stats-grid stats-grid-4">
+        <div class="stat-card"><div class="stat-label">코드 응답</div><div class="stat-value" id="totalCode">-</div></div>
+        <div class="stat-card"><div class="stat-label">실수</div><div class="stat-value" id="totalMistakes">-</div></div>
+        <div class="stat-card">
+          <div class="stat-label">실수율</div>
+          <div class="stat-value" id="totalRate">-</div>
+          <div class="stat-bar"><div class="stat-bar-fill" id="rateBar"></div></div>
+        </div>
+        <div class="stat-card"><div class="stat-label">대화 수</div><div class="stat-value" id="totalConvs">-</div></div>
+      </div>
+
+      <h2>프로젝트별</h2>
+      <div class="table-wrap">
+      <table class="admin-table">
+        <thead>
+          <tr><th>프로젝트</th><th>코드 응답</th><th>실수</th><th>실수율</th></tr>
+        </thead>
+        <tbody id="projectBody"></tbody>
+      </table>
+      </div>
+
+      <h2>실수 상세 <small id="mistakeCount" style="color:#8b949e;font-weight:normal"></small></h2>
+      <div id="mistakeList"></div>
+
+    </div>
+  </div>
+
+  <script>
+    async function runAnalysis() {
+      const btn = document.getElementById('analyzeBtn');
+      const status = document.getElementById('analyzeStatus');
+      btn.disabled = true;
+      btn.textContent = '분석 중...';
+      status.textContent = 'JSONL 파일을 파싱하고 있습니다...';
+
+      try {
+        const res = await fetch('/api/analyze', {method: 'POST'});
+        const d = await res.json();
+        renderResults(d);
+        status.textContent = '';
+      } catch(e) {
+        status.textContent = '분석 실패: ' + e.message;
+        status.style.color = '#f85149';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Analyze';
+      }
+    }
+
+    function renderResults(d) {
+      document.getElementById('results').style.display = 'block';
+
+      const t = d.totals;
+      document.getElementById('totalCode').textContent = t.code_responses.toLocaleString() + '건';
+      document.getElementById('totalMistakes').textContent = t.mistakes.toLocaleString() + '건';
+      document.getElementById('totalRate').textContent = t.mistake_rate + '%';
+      document.getElementById('totalConvs').textContent = t.conversations + '개';
+
+      const bar = document.getElementById('rateBar');
+      bar.style.width = Math.min(t.mistake_rate, 100) + '%';
+      bar.style.background = t.mistake_rate > 30 ? '#f85149' : t.mistake_rate > 15 ? '#d29922' : '#3fb950';
+
+      // 프로젝트 테이블 (코드응답 있는 것만, 실수율 높은 순)
+      const projects = Object.entries(d.projects)
+        .filter(([_, s]) => s.code_responses > 0)
+        .sort((a, b) => b[1].mistakes - a[1].mistakes);
+
+      document.getElementById('projectBody').innerHTML = projects.map(([name, s]) => {
+        const color = s.mistake_rate > 30 ? '#f85149' : s.mistake_rate > 15 ? '#d29922' : '#3fb950';
+        return `
+          <tr>
+            <td title="${name.replace(/-/g, '/')}">${name.replace(/-/g, '/')}</td>
+            <td>${s.code_responses.toLocaleString()}</td>
+            <td>${s.mistakes}</td>
+            <td style="color:${color};font-weight:600">${s.mistake_rate}%</td>
+          </tr>`;
+      }).join('');
+
+      // 실수 상세
+      const active = d.mistakes.filter(m => !m.dismissed);
+      const dismissed = d.mistakes.filter(m => m.dismissed);
+      document.getElementById('mistakeCount').textContent =
+        `(${active.length}건${dismissed.length ? ' / 제외 ' + dismissed.length + '건' : ''})`;
+      document.getElementById('mistakeList').innerHTML =
+        active.map(m => renderMistake(m, false)).join('') +
+        (dismissed.length ? `<details style="margin-top:16px"><summary style="cursor:pointer;color:#8b949e;font-size:13px;margin-bottom:8px">제외된 항목 (${dismissed.length}건)</summary>` +
+          dismissed.map(m => renderMistake(m, true)).join('') + '</details>' : '');
+    }
+
+    let lastData = null;
+
+    function renderMistake(m, isDismissed) {
+      const btnStyle = isDismissed
+        ? 'background:#1f3a5f;color:#58a6ff;border:none;padding:2px 10px;border-radius:4px;cursor:pointer;font-size:11px'
+        : 'background:#3d1f1f;color:#f85149;border:none;padding:2px 10px;border-radius:4px;cursor:pointer;font-size:11px';
+      const btnText = isDismissed ? '복원' : '제외';
+      const action = isDismissed ? 'restore' : 'dismiss';
+      const opacity = isDismissed ? 'opacity:0.6' : '';
+      return `
+        <div class="mistake-item" id="m-${m.uuid}" style="${opacity}">
+          <div class="mistake-meta">
+            <span class="role-badge ${m.mistake_type === 'self_correction' ? 'user' : 'assistant'}">${m.mistake_type}</span>
+            <span>${m.project?.replace(/-/g,'/') || ''}</span>
+            <span>${m.timestamp ? new Date(m.timestamp).toLocaleString('ko-KR') : ''}</span>
+            <a href="/conversation/${m.conversation_id}" style="color:var(--accent);text-decoration:none">대화 보기</a>
+            <button style="${btnStyle}" onclick="toggleMistake('${m.uuid}', '${action}')">${btnText}</button>
+          </div>
+          <div class="mistake-content">${escapeHtml(m.content_preview)}</div>
+        </div>`;
+    }
+
+    async function toggleMistake(uuid, action) {
+      const endpoint = action === 'dismiss' ? '/api/dismiss-mistake' : '/api/restore-mistake';
+      await fetch(endpoint + '?uuid=' + encodeURIComponent(uuid), {method: 'POST'});
+      // 재분석
+      runAnalysis();
+    }
+
+    function escapeHtml(text) {
+      const d = document.createElement('div');
+      d.textContent = text || '';
+      return d.innerHTML;
+    }
+  </script>
+</body>
+</html>

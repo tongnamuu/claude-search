@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>관리 - Claude Chat Search</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% include "nav.html" %}
+  <div class="container">
+
+    <h2>인덱스</h2>
+    <div class="stats-grid stats-grid-2">
+      <div class="stat-card"><div class="stat-label">총 문서</div><div class="stat-value" id="docCount">-</div></div>
+      <div class="stat-card"><div class="stat-label">인덱스 크기</div><div class="stat-value" id="storeSize">-</div></div>
+    </div>
+
+    <h2>Elasticsearch</h2>
+    <div class="stats-grid stats-grid-2">
+      <div class="stat-card">
+        <div class="stat-label">메모리 (JVM Heap)</div>
+        <div class="stat-value" id="esMem">-</div>
+        <div class="stat-bar"><div class="stat-bar-fill" id="esMemBar"></div></div>
+      </div>
+      <div class="stat-card"><div class="stat-label">CPU</div><div class="stat-value" id="esCpu">-</div></div>
+    </div>
+
+    <h2>App (FastAPI)</h2>
+    <div class="stats-grid stats-grid-3">
+      <div class="stat-card"><div class="stat-label">메모리 (RSS)</div><div class="stat-value" id="appMem">-</div></div>
+      <div class="stat-card"><div class="stat-label">CPU (user)</div><div class="stat-value" id="appCpuUser">-</div></div>
+      <div class="stat-card"><div class="stat-label">CPU (sys)</div><div class="stat-value" id="appCpuSys">-</div></div>
+    </div>
+
+    <h2>프로젝트별 현황</h2>
+    <div class="table-wrap">
+    <table class="admin-table" id="projectTable">
+      <thead>
+        <tr><th>프로젝트</th><th>문서 수</th><th>대화 수</th><th>최근 활동</th><th></th></tr>
+      </thead>
+      <tbody id="projectBody"></tbody>
+    </table>
+    </div>
+
+    <h2>데이터 정리</h2>
+    <div class="cleanup-box">
+      <label>이 날짜 이전 데이터 삭제:</label>
+      <input type="date" id="cleanupDate">
+      <button onclick="doCleanup()" class="btn-danger">삭제</button>
+    </div>
+    <div id="cleanupStatus" style="margin-top:8px;font-size:13px;color:#8b949e"></div>
+
+  </div>
+
+  <script>
+    loadStats();
+
+    async function loadStats() {
+      const res = await fetch('/api/stats');
+      const d = await res.json();
+
+      // 인덱스
+      document.getElementById('docCount').textContent = d.index.doc_count.toLocaleString() + '건';
+      document.getElementById('storeSize').textContent = d.index.store_size_mb + ' MB';
+
+      // ES
+      document.getElementById('esMem').textContent = `${d.es.mem_used_mb} / ${d.es.mem_max_mb} MB`;
+      const bar = document.getElementById('esMemBar');
+      bar.style.width = d.es.mem_percent + '%';
+      bar.style.background = d.es.mem_percent > 80 ? '#f85149' : '#58a6ff';
+      document.getElementById('esCpu').textContent = d.es.cpu_percent + '%';
+
+      // App
+      document.getElementById('appMem').textContent = d.app.mem_mb + ' MB';
+      document.getElementById('appCpuUser').textContent = d.app.cpu_user_sec + 's';
+      document.getElementById('appCpuSys').textContent = d.app.cpu_sys_sec + 's';
+
+      // 프로젝트 테이블
+      const tbody = document.getElementById('projectBody');
+      tbody.innerHTML = d.projects.map(p => `
+        <tr>
+          <td title="${p.name.replace(/-/g, '/')}">${p.name.replace(/-/g, '/')}</td>
+          <td>${p.doc_count.toLocaleString()}</td>
+          <td>${p.conversation_count}</td>
+          <td>${p.latest ? new Date(p.latest).toLocaleDateString('ko-KR') : '-'}</td>
+          <td><button class="btn-sm btn-danger" onclick="deleteProject('${p.name}', this)">삭제</button></td>
+        </tr>
+      `).join('');
+    }
+
+    async function deleteProject(name, btn) {
+      if (!confirm(`"${name.replace(/-/g, '/')}" 프로젝트의 모든 대화를 삭제하시겠습니까?`)) return;
+      btn.disabled = true;
+      btn.textContent = '...';
+      const res = await fetch('/api/project/' + encodeURIComponent(name), {method: 'DELETE'});
+      const data = await res.json();
+      alert(`${data.deleted}건 삭제 완료`);
+      loadStats();
+    }
+
+    async function doCleanup() {
+      const date = document.getElementById('cleanupDate').value;
+      if (!date) { alert('날짜를 선택하세요'); return; }
+      if (!confirm(`${date} 이전의 모든 데이터를 삭제하시겠습니까?`)) return;
+
+      const status = document.getElementById('cleanupStatus');
+      status.textContent = '삭제 중...';
+      const res = await fetch('/api/cleanup?before=' + date, {method: 'POST'});
+      const data = await res.json();
+      status.textContent = `${data.deleted}건 삭제 완료`;
+      status.style.color = '#3fb950';
+      loadStats();
+      setTimeout(() => { status.textContent = ''; status.style.color = '#8b949e'; }, 5000);
+    }
+  </script>
+</body>
+</html>
