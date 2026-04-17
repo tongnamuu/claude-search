@@ -44,6 +44,9 @@ MISTAKE_PATTERNS_KO = [
     r"잘\s*안\s*되",
     r"다시\s*(해보|시도|수정|작성)",
     r"틀렸",
+    r"오진",
+    r"착각",
+    r"혼동했",
 ]
 
 MISTAKE_PATTERNS_EN = [
@@ -68,6 +71,11 @@ MISTAKE_PATTERNS_KO_EXTRA = [
     r"제가.*(?:잘못|틀리|실수)",
     r"잘못된\s*정보",
     r"단정지은.*잘못",
+    r"제\s*착오",
+    r"알려드린.*(?:잘못|틀|부정확)",
+    r"말씀드린.*(?:잘못|틀|부정확)",
+    r"부정확한?\s*(?:정보|내용|답변)",
+    r"정확하지\s*않",
 ]
 
 MISTAKE_PATTERNS = [re.compile(p) for p in MISTAKE_PATTERNS_KO + MISTAKE_PATTERNS_EN + MISTAKE_PATTERNS_KO_EXTRA]
