@@ -4,10 +4,9 @@ Claude CLI(claude code)에서 나눈 모든 대화를 Elasticsearch에 인덱싱
 
 ## 기술 스택
 
-- **Python 3.11+** — 인덱서, 웹 서버 (venv 사용)
+- **Python 3.13** — 인덱서, 웹 서버 (venv 사용)
 - **Elasticsearch 9.0** — 전문 검색 엔진 (Docker)
 - **FastAPI + Jinja2** — 웹 검색 UI
-- **watchdog** — 파일 변경 감시 (선택)
 
 ## 구조
 
@@ -56,6 +55,8 @@ pip install -r requirements.txt
 ### 3. 인덱싱
 
 ```bash
+source venv/bin/activate
+
 # 변경분만 인덱싱 (증분)
 python3 indexer.py
 
@@ -66,6 +67,7 @@ python3 indexer.py --force
 ### 4. 웹 서버 실행
 
 ```bash
+source venv/bin/activate
 python3 app.py
 ```
 
