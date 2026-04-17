@@ -10,8 +10,10 @@ from pathlib import Path
 from elasticsearch import Elasticsearch
 from elasticsearch.helpers import bulk
 
+import embedder
+
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
-ES_INDEX = "claude-conversations"
+ES_INDEX = "claude-conversations-v2"
 STATE_FILE = Path(__file__).parent / ".index-state.json"
 
 
@@ -61,6 +63,12 @@ def create_index(es: Elasticsearch):
                 "slug": {"type": "keyword"},
                 "is_subagent": {"type": "boolean"},
                 "agent_type": {"type": "keyword"},
+                "content_embedding": {
+                    "type": "dense_vector",
+                    "dims": 1024,
+                    "index": True,
+                    "similarity": "cosine",
+                },
             },
         },
     )
@@ -164,11 +172,23 @@ def save_state(state: dict):
     STATE_FILE.write_text(json.dumps(state))
 
 
+def add_embeddings(docs: list[dict]):
+    """assistant 메시지에 임베딩 벡터 추가."""
+    assistant_docs = [d for d in docs if d.get("role") == "assistant"]
+    if not assistant_docs:
+        return
+    texts = [d.get("content", "")[:400] for d in assistant_docs]
+    vectors = embedder.embed_texts(texts)
+    for doc, vec in zip(assistant_docs, vectors):
+        doc["content_embedding"] = vec
+
+
 def index_file(es: Elasticsearch, filepath: Path, **kwargs) -> int:
     """단일 JSONL 파일 인덱싱. 반환값: 인덱싱된 문서 수."""
     docs = parse_jsonl_file(filepath, **kwargs)
     if not docs:
         return 0
+    add_embeddings(docs)
     success, errors = bulk(es, docs, raise_on_error=False)
     if errors:
         print(f"  경고: {len(errors)}건 오류 발생")

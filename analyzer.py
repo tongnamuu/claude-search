@@ -4,8 +4,14 @@ import json
 import re
 from pathlib import Path
 
+from elasticsearch import Elasticsearch
+
+import embedder
+
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
+ES_INDEX = "claude-conversations-v2"
 DISMISSED_FILE = Path(__file__).parent / ".dismissed-mistakes.json"
+SEMANTIC_THRESHOLD = 0.75
 
 
 def load_dismissed() -> set:
@@ -179,6 +185,36 @@ def detect_mistakes(text: str) -> list[str]:
     return found
 
 
+def detect_mistakes_semantic(es: Elasticsearch, seed_embeddings: list[dict], threshold: float = SEMANTIC_THRESHOLD) -> dict:
+    """ES knn 쿼리로 시맨틱 실수 감지. {message_uuid: {"score": float, "seed_text": str}} 반환."""
+    results = {}
+
+    for seed in seed_embeddings:
+        resp = es.search(
+            index=ES_INDEX,
+            knn={
+                "field": "content_embedding",
+                "query_vector": seed["embedding"],
+                "k": 50,
+                "num_candidates": 200,
+                "filter": {"term": {"role": "assistant"}},
+            },
+            size=50,
+            source=["message_uuid"],
+        )
+
+        for hit in resp["hits"]["hits"]:
+            score = hit["_score"]
+            if score < threshold:
+                continue
+            uuid = hit["_source"]["message_uuid"]
+            # 더 높은 score가 있으면 갱신
+            if uuid not in results or results[uuid]["score"] < score:
+                results[uuid] = {"score": score, "seed_text": seed["text"]}
+
+    return results
+
+
 def detect_tool_retry(records: list[dict], idx: int) -> bool:
     """Edit 실패 후 같은 파일에 대한 재시도 패턴 감지."""
     current = records[idx]
@@ -231,8 +267,10 @@ def detect_tool_retry(records: list[dict], idx: int) -> bool:
     return False
 
 
-def analyze_conversation(filepath: Path) -> dict:
-    """단일 대화 파일 분석."""
+def analyze_conversation(filepath: Path, semantic_uuids: dict = None) -> dict:
+    """단일 대화 파일 분석. semantic_uuids: {uuid: {"score", "seed_text"}} from knn."""
+    if semantic_uuids is None:
+        semantic_uuids = {}
     records = []
     with open(filepath, "r", encoding="utf-8") as f:
         for line in f:
@@ -298,19 +336,31 @@ def analyze_conversation(filepath: Path) -> dict:
         if is_code:
             code_responses += 1
 
-        # 실수 감지 1: 텍스트 패턴
+        # 실수 감지 1: regex + semantic 합집합
         text = extract_text_from_message(msg)
-        matched = detect_mistakes(text)
+        uuid = record.get("uuid", "")
+        regex_matched = detect_mistakes(text)
+        semantic_hit = semantic_uuids.get(uuid)
 
-        if matched:
+        if regex_matched or semantic_hit:
+            # mistake_type 결정: regex, semantic, regex+semantic
+            if regex_matched and semantic_hit:
+                mistake_type = "regex+semantic"
+            elif regex_matched:
+                mistake_type = "regex"
+            else:
+                mistake_type = "semantic"
+
             mistakes += 1
             mistakes_detail.append({
                 "timestamp": record.get("timestamp", ""),
                 "content_preview": text[:150].strip(),
-                "mistake_type": "self_correction",
-                "patterns": matched[:3],
+                "mistake_type": mistake_type,
+                "patterns": regex_matched[:3] if regex_matched else [],
+                "semantic_score": round(semantic_hit["score"], 3) if semantic_hit else None,
+                "semantic_seed": semantic_hit["seed_text"] if semantic_hit else None,
                 "tool_names": tool_names,
-                "uuid": record.get("uuid", ""),
+                "uuid": uuid,
             })
             continue
 
@@ -323,7 +373,7 @@ def analyze_conversation(filepath: Path) -> dict:
                 "mistake_type": "tool_retry",
                 "patterns": [],
                 "tool_names": tool_names,
-                "uuid": record.get("uuid", ""),
+                "uuid": uuid,
             })
 
     return {
@@ -337,8 +387,19 @@ def analyze_conversation(filepath: Path) -> dict:
 
 
 def analyze_all() -> dict:
-    """모든 프로젝트의 대화를 분석."""
+    """모든 프로젝트의 대화를 분석. regex + semantic 합집합."""
     dismissed = load_dismissed()
+
+    # 시맨틱 실수 감지: ES knn 일괄 조회
+    semantic_uuids = {}
+    try:
+        es = Elasticsearch("http://localhost:9200")
+        if es.ping() and es.indices.exists(index=ES_INDEX):
+            seed_embeddings = embedder.load_seed_embeddings()
+            semantic_uuids = detect_mistakes_semantic(es, seed_embeddings)
+            print(f"시맨틱 감지: {len(semantic_uuids)}건 후보")
+    except Exception as e:
+        print(f"시맨틱 감지 건너뜀 (ES 연결 실패): {e}")
 
     projects = {}
     totals = {
@@ -366,7 +427,7 @@ def analyze_all() -> dict:
         }
 
         for jsonl_file in project_dir.glob("*.jsonl"):
-            result = analyze_conversation(jsonl_file)
+            result = analyze_conversation(jsonl_file, semantic_uuids=semantic_uuids)
             proj_stats["code_responses"] += result["code_responses"]
             proj_stats["planning_messages"] += result["planning_messages"]
             proj_stats["total_assistant"] += result["total_assistant"]
