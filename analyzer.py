@@ -11,7 +11,8 @@ import embedder
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
 ES_INDEX = "claude-conversations-v2"
 DISMISSED_FILE = Path(__file__).parent / ".dismissed-mistakes.json"
-SEMANTIC_THRESHOLD = 0.75
+SEMANTIC_THRESHOLD = 0.85
+SEMANTIC_MIN_SEEDS = 3
 
 
 def load_dismissed() -> set:
@@ -43,8 +44,9 @@ MISTAKE_PATTERNS_KO = [
     r"수정하겠",
     r"문제가\s*(있|발생|생겼)",
     r"오류가",
-    r"누락",
-    r"빠뜨",
+    r"누락했",
+    r"누락된\s*부분",
+    r"빠뜨렸",
     r"빠졌",
     r"깜빡",
     r"잘\s*안\s*되",
@@ -185,9 +187,15 @@ def detect_mistakes(text: str) -> list[str]:
     return found
 
 
-def detect_mistakes_semantic(es: Elasticsearch, seed_embeddings: list[dict], threshold: float = SEMANTIC_THRESHOLD) -> dict:
-    """ES knn 쿼리로 시맨틱 실수 감지. {message_uuid: {"score": float, "seed_text": str}} 반환."""
-    results = {}
+def detect_mistakes_semantic(es: Elasticsearch, seed_embeddings: list[dict],
+                             threshold: float = SEMANTIC_THRESHOLD,
+                             min_seeds: int = SEMANTIC_MIN_SEEDS) -> dict:
+    """ES knn + 다중 seed 합의 방식 시맨틱 실수 감지.
+    단일 seed 매칭이 아닌, threshold 이상인 seed가 min_seeds개 이상일 때만 실수로 판정.
+    반환: {message_uuid: {"score": float, "seed_text": str, "seed_count": int}}
+    """
+    # 1단계: knn으로 후보 수집 (uuid → seed별 score 리스트)
+    candidates = {}  # {uuid: [(score, seed_text), ...]}
 
     for seed in seed_embeddings:
         resp = es.search(
@@ -208,9 +216,20 @@ def detect_mistakes_semantic(es: Elasticsearch, seed_embeddings: list[dict], thr
             if score < threshold:
                 continue
             uuid = hit["_source"]["message_uuid"]
-            # 더 높은 score가 있으면 갱신
-            if uuid not in results or results[uuid]["score"] < score:
-                results[uuid] = {"score": score, "seed_text": seed["text"]}
+            if uuid not in candidates:
+                candidates[uuid] = []
+            candidates[uuid].append((score, seed["text"]))
+
+    # 2단계: min_seeds개 이상 seed에서 threshold를 넘은 것만 통과
+    results = {}
+    for uuid, hits in candidates.items():
+        if len(hits) >= min_seeds:
+            best = max(hits, key=lambda x: x[0])
+            results[uuid] = {
+                "score": best[0],
+                "seed_text": best[1],
+                "seed_count": len(hits),
+            }
 
     return results
 
@@ -237,34 +256,30 @@ def detect_tool_retry(records: list[dict], idx: int) -> bool:
     if not curr_files:
         return False
 
-    # 이전 assistant 메시지에서 같은 파일을 Edit/Write한 적이 있고
-    # 그 사이에 에러가 있었는지 확인 (최근 3개 메시지)
+    # 이전 메시지에서 같은 파일에 대한 Edit/Write 에러가 있었는지 확인 (최근 4개 메시지)
+    # 조건: (1) 이전 assistant가 같은 파일을 편집 AND (2) 그 결과에 에러 발생
+    prev_edited_same = False
+    has_error = False
     for prev_idx in range(max(0, idx - 4), idx):
         prev = records[prev_idx]
-        if prev.get("type") != "assistant":
-            # tool result에서 에러 확인
+        if prev.get("type") == "assistant":
+            prev_msg = prev.get("message", {})
+            prev_content = prev_msg.get("content", [])
+            if isinstance(prev_content, list):
+                for block in prev_content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        if block.get("name", "") in ("Edit", "Write"):
+                            fp = block.get("input", {}).get("file_path", "")
+                            if fp in curr_files:
+                                prev_edited_same = True
+        else:
             tool_result = prev.get("toolUseResult", {})
             if isinstance(tool_result, dict):
                 result_content = str(tool_result.get("content", ""))
                 if any(kw in result_content.lower() for kw in ["error", "failed", "not unique"]):
-                    # 에러 발생 후 같은 파일 재시도 = 실수
-                    return True
-            continue
+                    has_error = True
 
-        prev_msg = prev.get("message", {})
-        prev_content = prev_msg.get("content", [])
-        if not isinstance(prev_content, list):
-            continue
-
-        for block in prev_content:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                name = block.get("name", "")
-                if name in ("Edit", "Write"):
-                    fp = block.get("input", {}).get("file_path", "")
-                    if fp in curr_files:
-                        return True
-
-    return False
+    return prev_edited_same and has_error
 
 
 def analyze_conversation(filepath: Path, semantic_uuids: dict = None) -> dict:
