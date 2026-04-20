@@ -14,7 +14,7 @@ app = FastAPI(title="Claude Chat Search")
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
-ES_INDEX = "claude-conversations"
+ES_INDEX = "claude-conversations-v2"
 
 
 def get_es() -> Elasticsearch:

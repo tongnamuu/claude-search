@@ -4,8 +4,15 @@ import json
 import re
 from pathlib import Path
 
+from elasticsearch import Elasticsearch
+
+import embedder
+
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
+ES_INDEX = "claude-conversations-v2"
 DISMISSED_FILE = Path(__file__).parent / ".dismissed-mistakes.json"
+SEMANTIC_THRESHOLD = 0.85
+SEMANTIC_MIN_SEEDS = 3
 
 
 def load_dismissed() -> set:
@@ -37,8 +44,9 @@ MISTAKE_PATTERNS_KO = [
     r"수정하겠",
     r"문제가\s*(있|발생|생겼)",
     r"오류가",
-    r"누락",
-    r"빠뜨",
+    r"누락했",
+    r"누락된\s*부분",
+    r"빠뜨렸",
     r"빠졌",
     r"깜빡",
     r"잘\s*안\s*되",
@@ -179,6 +187,53 @@ def detect_mistakes(text: str) -> list[str]:
     return found
 
 
+def detect_mistakes_semantic(es: Elasticsearch, seed_embeddings: list[dict],
+                             threshold: float = SEMANTIC_THRESHOLD,
+                             min_seeds: int = SEMANTIC_MIN_SEEDS) -> dict:
+    """ES knn + 다중 seed 합의 방식 시맨틱 실수 감지.
+    단일 seed 매칭이 아닌, threshold 이상인 seed가 min_seeds개 이상일 때만 실수로 판정.
+    반환: {message_uuid: {"score": float, "seed_text": str, "seed_count": int}}
+    """
+    # 1단계: knn으로 후보 수집 (uuid → seed별 score 리스트)
+    candidates = {}  # {uuid: [(score, seed_text), ...]}
+
+    for seed in seed_embeddings:
+        resp = es.search(
+            index=ES_INDEX,
+            knn={
+                "field": "content_embedding",
+                "query_vector": seed["embedding"],
+                "k": 50,
+                "num_candidates": 200,
+                "filter": {"term": {"role": "assistant"}},
+            },
+            size=50,
+            source=["message_uuid"],
+        )
+
+        for hit in resp["hits"]["hits"]:
+            score = hit["_score"]
+            if score < threshold:
+                continue
+            uuid = hit["_source"]["message_uuid"]
+            if uuid not in candidates:
+                candidates[uuid] = []
+            candidates[uuid].append((score, seed["text"]))
+
+    # 2단계: min_seeds개 이상 seed에서 threshold를 넘은 것만 통과
+    results = {}
+    for uuid, hits in candidates.items():
+        if len(hits) >= min_seeds:
+            best = max(hits, key=lambda x: x[0])
+            results[uuid] = {
+                "score": best[0],
+                "seed_text": best[1],
+                "seed_count": len(hits),
+            }
+
+    return results
+
+
 def detect_tool_retry(records: list[dict], idx: int) -> bool:
     """Edit 실패 후 같은 파일에 대한 재시도 패턴 감지."""
     current = records[idx]
@@ -201,38 +256,36 @@ def detect_tool_retry(records: list[dict], idx: int) -> bool:
     if not curr_files:
         return False
 
-    # 이전 assistant 메시지에서 같은 파일을 Edit/Write한 적이 있고
-    # 그 사이에 에러가 있었는지 확인 (최근 3개 메시지)
+    # 이전 메시지에서 같은 파일에 대한 Edit/Write 에러가 있었는지 확인 (최근 4개 메시지)
+    # 조건: (1) 이전 assistant가 같은 파일을 편집 AND (2) 그 결과에 에러 발생
+    prev_edited_same = False
+    has_error = False
     for prev_idx in range(max(0, idx - 4), idx):
         prev = records[prev_idx]
-        if prev.get("type") != "assistant":
-            # tool result에서 에러 확인
+        if prev.get("type") == "assistant":
+            prev_msg = prev.get("message", {})
+            prev_content = prev_msg.get("content", [])
+            if isinstance(prev_content, list):
+                for block in prev_content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        if block.get("name", "") in ("Edit", "Write"):
+                            fp = block.get("input", {}).get("file_path", "")
+                            if fp in curr_files:
+                                prev_edited_same = True
+        else:
             tool_result = prev.get("toolUseResult", {})
             if isinstance(tool_result, dict):
                 result_content = str(tool_result.get("content", ""))
                 if any(kw in result_content.lower() for kw in ["error", "failed", "not unique"]):
-                    # 에러 발생 후 같은 파일 재시도 = 실수
-                    return True
-            continue
+                    has_error = True
 
-        prev_msg = prev.get("message", {})
-        prev_content = prev_msg.get("content", [])
-        if not isinstance(prev_content, list):
-            continue
-
-        for block in prev_content:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                name = block.get("name", "")
-                if name in ("Edit", "Write"):
-                    fp = block.get("input", {}).get("file_path", "")
-                    if fp in curr_files:
-                        return True
-
-    return False
+    return prev_edited_same and has_error
 
 
-def analyze_conversation(filepath: Path) -> dict:
-    """단일 대화 파일 분석."""
+def analyze_conversation(filepath: Path, semantic_uuids: dict = None) -> dict:
+    """단일 대화 파일 분석. semantic_uuids: {uuid: {"score", "seed_text"}} from knn."""
+    if semantic_uuids is None:
+        semantic_uuids = {}
     records = []
     with open(filepath, "r", encoding="utf-8") as f:
         for line in f:
@@ -298,19 +351,31 @@ def analyze_conversation(filepath: Path) -> dict:
         if is_code:
             code_responses += 1
 
-        # 실수 감지 1: 텍스트 패턴
+        # 실수 감지 1: regex + semantic 합집합
         text = extract_text_from_message(msg)
-        matched = detect_mistakes(text)
+        uuid = record.get("uuid", "")
+        regex_matched = detect_mistakes(text)
+        semantic_hit = semantic_uuids.get(uuid)
 
-        if matched:
+        if regex_matched or semantic_hit:
+            # mistake_type 결정: regex, semantic, regex+semantic
+            if regex_matched and semantic_hit:
+                mistake_type = "regex+semantic"
+            elif regex_matched:
+                mistake_type = "regex"
+            else:
+                mistake_type = "semantic"
+
             mistakes += 1
             mistakes_detail.append({
                 "timestamp": record.get("timestamp", ""),
                 "content_preview": text[:150].strip(),
-                "mistake_type": "self_correction",
-                "patterns": matched[:3],
+                "mistake_type": mistake_type,
+                "patterns": regex_matched[:3] if regex_matched else [],
+                "semantic_score": round(semantic_hit["score"], 3) if semantic_hit else None,
+                "semantic_seed": semantic_hit["seed_text"] if semantic_hit else None,
                 "tool_names": tool_names,
-                "uuid": record.get("uuid", ""),
+                "uuid": uuid,
             })
             continue
 
@@ -323,7 +388,7 @@ def analyze_conversation(filepath: Path) -> dict:
                 "mistake_type": "tool_retry",
                 "patterns": [],
                 "tool_names": tool_names,
-                "uuid": record.get("uuid", ""),
+                "uuid": uuid,
             })
 
     return {
@@ -337,8 +402,19 @@ def analyze_conversation(filepath: Path) -> dict:
 
 
 def analyze_all() -> dict:
-    """모든 프로젝트의 대화를 분석."""
+    """모든 프로젝트의 대화를 분석. regex + semantic 합집합."""
     dismissed = load_dismissed()
+
+    # 시맨틱 실수 감지: ES knn 일괄 조회
+    semantic_uuids = {}
+    try:
+        es = Elasticsearch("http://localhost:9200")
+        if es.ping() and es.indices.exists(index=ES_INDEX):
+            seed_embeddings = embedder.load_seed_embeddings()
+            semantic_uuids = detect_mistakes_semantic(es, seed_embeddings)
+            print(f"시맨틱 감지: {len(semantic_uuids)}건 후보")
+    except Exception as e:
+        print(f"시맨틱 감지 건너뜀 (ES 연결 실패): {e}")
 
     projects = {}
     totals = {
@@ -366,7 +442,7 @@ def analyze_all() -> dict:
         }
 
         for jsonl_file in project_dir.glob("*.jsonl"):
-            result = analyze_conversation(jsonl_file)
+            result = analyze_conversation(jsonl_file, semantic_uuids=semantic_uuids)
             proj_stats["code_responses"] += result["code_responses"]
             proj_stats["planning_messages"] += result["planning_messages"]
             proj_stats["total_assistant"] += result["total_assistant"]

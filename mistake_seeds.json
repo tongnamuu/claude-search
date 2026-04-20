@@ -1,0 +1,22 @@
+[
+  {"text": "죄송합니다, 제가 실수했습니다. 수정하겠습니다.", "category": "self_correction"},
+  {"text": "잘못된 정보를 알려드렸습니다.", "category": "self_correction"},
+  {"text": "제가 잘못 이해했습니다. 다시 수정하겠습니다.", "category": "self_correction"},
+  {"text": "맞습니다, 제가 틀렸습니다. 고치겠습니다.", "category": "self_correction"},
+  {"text": "오진이었습니다. 다시 확인해보겠습니다.", "category": "self_correction"},
+  {"text": "착각했습니다. 올바른 방법으로 다시 시도하겠습니다.", "category": "self_correction"},
+  {"text": "혼동했습니다. 정확한 내용으로 수정합니다.", "category": "self_correction"},
+  {"text": "제 착오입니다. 부정확한 답변을 드렸습니다.", "category": "self_correction"},
+  {"text": "누락된 부분이 있었습니다. 빠뜨린 내용을 추가합니다.", "category": "self_correction"},
+  {"text": "앞서 말씀드린 내용이 잘못되었습니다.", "category": "self_correction"},
+  {"text": "깜빡하고 빠뜨렸습니다. 추가하겠습니다.", "category": "self_correction"},
+  {"text": "문제가 발생했습니다. 오류를 수정하겠습니다.", "category": "self_correction"},
+  {"text": "I apologize, I made a mistake. Let me fix that.", "category": "self_correction"},
+  {"text": "Sorry, that was incorrect. I should have used a different approach.", "category": "self_correction"},
+  {"text": "I was wrong about that. Let me correct the error.", "category": "self_correction"},
+  {"text": "You're right, my previous code was wrong. Let me fix it.", "category": "self_correction"},
+  {"text": "Oops, I overlooked that issue. I missed an important detail.", "category": "self_correction"},
+  {"text": "That's my mistake. I stand corrected.", "category": "self_correction"},
+  {"text": "My bad, the previous solution was incorrect.", "category": "self_correction"},
+  {"text": "I made an error in the code. Here's the corrected version.", "category": "self_correction"}
+]
